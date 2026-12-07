@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
 import { buildIcs, escapeText, firstOccurrence, foldLine, googleCalendarUrl, monthlyRule } from '../../web/calendar.js';
-import { emptyData, nextId, parseBackup, serializeBackup } from '../../web/store.js';
+import { addCard, addCharge, addPayment } from '../../web/ledger.js';
+import { emptyData, parseBackup, serializeBackup } from '../../web/store.js';
 
 const card = {
   id: 1,
@@ -78,47 +79,65 @@ describe('行事曆', () => {
 describe('備份', () => {
   const sample = () => {
     const data = emptyData();
-    data.cards.push({ ...card, id: nextId(data), bank: '', note: '' });
-    data.transactions.push({ id: nextId(data), cardId: 1, date: '2026-10-30', amount: 265500, description: '晚餐', category: '餐飲' });
-    data.payments.push({ id: nextId(data), cardId: 1, date: '2026-11-01', amount: 100000, note: '' });
-    data.installments.push({ id: nextId(data), cardId: 1, startDate: '2026-08-10', totalAmount: 3600000, periods: 12, description: '' });
-    data.overrides.push({ cardId: 1, closingDate: '2026-10-25', balance: 1234500, minPayment: null });
+    const id = addCard(data, { name: '國泰CUBE', statementDay: 25, dueDay: 9, startMonth: '2026-11', initialDebt: 500000 });
+    addCharge(data, id, '2026-12', 265500);
+    addPayment(data, id, '2026-12', { date: '2026-12-03', amount: 100000, note: '自動扣繳' });
     return data;
   };
 
   test('匯出後可完整匯入', () => {
     const data = sample();
-    const restored = parseBackup(serializeBackup(data));
+    const restored = parseBackup(serializeBackup(data), '2026-12-07');
     assert.deepEqual(restored.cards, data.cards);
-    assert.deepEqual(restored.transactions, data.transactions);
-    assert.deepEqual(restored.overrides, data.overrides);
-    assert.equal(restored.nextId, 5);
+    assert.deepEqual(restored.months, JSON.parse(JSON.stringify(data.months)));
+    assert.equal(restored.nextId, data.nextId);
   });
 
   test('nextId 不會與既有 ID 衝突', () => {
     const data = sample();
     data.nextId = 1;
-    assert.equal(parseBackup(JSON.stringify(data)).nextId, 5);
+    assert.equal(parseBackup(JSON.stringify(data), '2026-12-07').nextId, 3);
+  });
+
+  test('舊版備份檔會自動轉成新版', () => {
+    const v1 = {
+      version: 1,
+      nextId: 3,
+      cards: [{ id: 1, name: '富邦J', statementDay: 5, dueDay: 20, creditLimit: 0, minRate: 10, minFloor: 100000 }],
+      transactions: [{ id: 2, cardId: 1, date: '2026-12-06', amount: 80000 }],
+      payments: [],
+      installments: [],
+      overrides: [],
+    };
+    const out = parseBackup(JSON.stringify(v1), '2026-12-07');
+    assert.equal(out.version, 2);
+    assert.equal(out.cards[0].name, '富邦J');
+    assert.deepEqual(out.months['2026-12'][1], { opening: 0, charges: 80000, payments: [] });
   });
 
   test('拒絕無效的備份檔', () => {
-    assert.throws(() => parseBackup('不是 JSON'), /不是有效的 JSON/);
-    assert.throws(() => parseBackup('{"version": 99}'), /不支援的資料版本/);
+    const t = '2026-12-07';
+    assert.throws(() => parseBackup('不是 JSON', t), /不是有效的 JSON/);
+    assert.throws(() => parseBackup('{"version": 99}', t), /不支援的資料版本/);
 
     const badCard = sample();
-    badCard.transactions[0].cardId = 42;
-    assert.throws(() => parseBackup(JSON.stringify(badCard)), /不存在的卡片/);
+    badCard.months['2026-12'][42] = { opening: null, charges: 1, payments: [] };
+    assert.throws(() => parseBackup(JSON.stringify(badCard), t), /不存在的卡片/);
 
     const badDate = sample();
-    badDate.payments[0].date = '2026-02-30';
-    assert.throws(() => parseBackup(JSON.stringify(badDate)), /不是有效的日期/);
+    badDate.months['2026-12'][1].payments[0].date = '2026-11-30';
+    assert.throws(() => parseBackup(JSON.stringify(badDate), t), /不在 2026-12/);
 
     const badAmount = sample();
-    badAmount.transactions[0].amount = 12.5;
-    assert.throws(() => parseBackup(JSON.stringify(badAmount)), /不是有效的數值/);
+    badAmount.months['2026-12'][1].charges = 12.5;
+    assert.throws(() => parseBackup(JSON.stringify(badAmount), t), /不是有效的數值/);
 
     const badDay = sample();
     badDay.cards[0].dueDay = 32;
-    assert.throws(() => parseBackup(JSON.stringify(badDay)), /繳款截止日/);
+    assert.throws(() => parseBackup(JSON.stringify(badDay), t), /繳款截止日/);
+
+    const dupName = sample();
+    dupName.cards.push({ ...dupName.cards[0], id: 99 });
+    assert.throws(() => parseBackup(JSON.stringify(dupName), t), /名稱重複/);
   });
 });
